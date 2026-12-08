@@ -151,6 +151,27 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual([entry["tag"] for entry in create["releases"]], ["1.2.3", "1.0.0"])
         self.assertEqual(create["releases"][1], old)
 
+    def test_republishing_replaces_a_v_prefixed_version_and_keeps_its_selection(self):
+        for version in ["1.2.3", "1.3.0-beta.1+build.4"]:
+            with self.subTest(version=version):
+                self.meta["version"] = version
+                current = {
+                    "tag": f"v{version}", "artifact_id": "current", "is_latest": True,
+                    "download_url": "https://example.test/current.zip", "requires": self.meta["requires"],
+                }
+                other = {
+                    "tag": "v1.0.0", "artifact_id": "stable", "date": "2026-01-01",
+                    "download_url": "https://example.test/stable.zip", "requires": self.meta["requires"],
+                }
+                stable_manifest = {**self.meta, "version": "1.0.0"}
+                with patch.object(publisher, "api_json", return_value={"manifest": stable_manifest}):
+                    payload = self.build([current, other])
+                self.assertEqual([release["tag"] for release in payload["releases"]], [version, "v1.0.0"])
+                self.assertEqual(payload["version"], version)
+                self.assertTrue(payload["releases"][0]["is_latest"])
+                self.assertEqual(payload["releases"][1], other)
+                self.assertNotIn("is_latest", payload["releases"][1])
+
     def test_requires_a_distributable(self):
         self.release["assets"] = []
         with self.assertRaises(SystemExit):

@@ -110,13 +110,18 @@ def fetch_existing_extension(ext_id: str) -> dict | None:
     return {**(published or {}), "releases": releases, "published_revision_id": revision_id}
 
 
+def release_version(tag: str) -> str:
+    """Match the API's optional leading-v release version alias."""
+    return tag.removeprefix("v")
+
+
 def merge_releases(new_release: dict, history: list) -> list:
     """Replace a same-version release and retain at most MAX_RELEASES entries."""
     merged = [new_release]
     merged.extend(
         entry
         for entry in history
-        if entry.get("tag") != new_release["tag"]
+        if release_version(entry["tag"]) != release_version(new_release["tag"])
     )
     if new_release.get("is_latest"):
         merged = [new_release, *({key: value for key, value in entry.items() if key != "is_latest"} for entry in merged[1:])]
@@ -310,7 +315,7 @@ def main() -> None:
 
     managed = [
         entry for entry in history
-        if entry.get("artifact_id") and entry["tag"] != version
+        if entry.get("artifact_id") and release_version(entry["tag"]) != version
     ]
     # An external release cannot supply the manifest for a managed listing.
     previous = (
@@ -319,7 +324,7 @@ def main() -> None:
         or next(iter(managed), None)
     )
     selected_manifest = archive_manifest
-    current = next((entry for entry in history if entry.get("tag") == version), None)
+    current = next((entry for entry in history if release_version(entry["tag"]) == version), None)
     if (current and current.get("is_latest")) or "-" not in version.split("+", 1)[0] or previous is None:
         new_release["is_latest"] = True
     else:
