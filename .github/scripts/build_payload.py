@@ -1,13 +1,11 @@
 """Build the extensions API content payloads for one release.
 
 Reads the package's manifest.json (v1 spec, see manifest.schema.json),
-plus the package README, resolves the download URL from the GitHub
-release's .zip asset, and writes two API content files:
+plus the package README and the release ZIP, and writes the selected request:
 
-* ``payload-create.json`` for POST /extensions (includes the ``identifier`` the
-  API requires on create),
-* ``payload-update.json`` for PUT /extensions/{id} (identical except the
-  ``identifier``, which that endpoint rejects as an unknown field).
+* ``payload.json`` contains the selected create or update body;
+* ``payload-target.json`` records whether the listing exists and the published
+  revision read alongside its history. Updates send that revision as If-Match.
 
 The new release entry is keyed by the plain version (``"0.8.9"``), not the
 git tag (``"branding-v0.8.9"``): the API sorts and compares releases
@@ -72,7 +70,7 @@ def find_package_dir(ext_id: str) -> str:
 
 
 def fetch_existing_extension(ext_id: str) -> dict | None:
-    """Read the public listing and its release history."""
+    """Read the registered publisher's owned record, including hidden history."""
     api_token = os.environ.get("API_TOKEN", "")
     api_base = os.environ.get("API_BASE_URL", "")
     if not api_token or not api_base:
@@ -92,12 +90,29 @@ def fetch_existing_extension(ext_id: str) -> dict | None:
     except Exception as exc:
         fail(f"Could not fetch existing releases for '{ext_id}': {exc}")
     result = body.get("result") if isinstance(body, dict) else None
-    releases = result.get("releases") if isinstance(result, dict) else None
-    if not isinstance(releases, list):
-        fail(f"Extensions API response for '{ext_id}' has no releases list")
-    if not all(isinstance(entry, dict) for entry in releases):
-        fail(f"Extensions API response for '{ext_id}' has a malformed release entry")
-    return result
+    if not isinstance(result, dict) or "published" not in result or "pending_revision" not in result or "published_revision_id" not in result:
+        fail(f"Extensions API response for '{ext_id}' is not an owned record; deploy the matching API before publishing")
+    if result["pending_revision"] is not None:
+        fail(f"Extension '{ext_id}' has a pending proposal; its owner must replace it or a moderator must review it")
+    published = result["published"]
+    if published is not None and not isinstance(published, dict):
+        fail(f"Extensions API response for '{ext_id}' has invalid published content")
+    revision_id = result["published_revision_id"]
+    if revision_id is not None:
+        try:
+            if str(uuid.UUID(revision_id)) != revision_id:
+                raise ValueError()
+        except (ValueError, TypeError, AttributeError):
+            fail("Extensions API returned an invalid published revision ID")
+    releases = (published or {}).get("releases", [])
+    if not isinstance(releases, list) or not all(isinstance(entry, dict) for entry in releases):
+        fail(f"Extensions API response for '{ext_id}' has malformed release history")
+    return {**(published or {}), "releases": releases, "published_revision_id": revision_id}
+
+
+def release_version(tag: str) -> str:
+    """Match the API's optional leading-v release version alias."""
+    return tag.removeprefix("v")
 
 
 def merge_releases(new_release: dict, history: list) -> list:
@@ -106,7 +121,7 @@ def merge_releases(new_release: dict, history: list) -> list:
     merged.extend(
         entry
         for entry in history
-        if entry.get("tag") != new_release["tag"]
+        if release_version(entry["tag"]) != release_version(new_release["tag"])
     )
     if new_release.get("is_latest"):
         merged = [new_release, *({key: value for key, value in entry.items() if key != "is_latest"} for entry in merged[1:])]
@@ -300,7 +315,7 @@ def main() -> None:
 
     managed = [
         entry for entry in history
-        if entry.get("artifact_id") and entry["tag"] != version
+        if entry.get("artifact_id") and release_version(entry["tag"]) != version
     ]
     # An external release cannot supply the manifest for a managed listing.
     previous = (
@@ -309,7 +324,7 @@ def main() -> None:
         or next(iter(managed), None)
     )
     selected_manifest = archive_manifest
-    current = next((entry for entry in history if entry.get("tag") == version), None)
+    current = next((entry for entry in history if release_version(entry["tag"]) == version), None)
     if (current and current.get("is_latest")) or "-" not in version.split("+", 1)[0] or previous is None:
         new_release["is_latest"] = True
     else:
@@ -325,19 +340,15 @@ def main() -> None:
     selected_release = next(entry for entry in content["releases"] if entry.get("is_latest"))
     content["download_url"] = selected_release["download_url"]
 
-    create_content = dict(content)
-    create_content["identifier"] = ext_id
-
-    size = len(json.dumps(create_content, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    if existing is None:
+        content["identifier"] = ext_id
+    size = len(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     if size > MAX_CONTENT_BYTES:
         fail("Built payload exceeds the 256 KiB content limit")
-
-    with open("payload-create.json", "w", encoding="utf-8") as handle:
-        json.dump(create_content, handle, ensure_ascii=False, separators=(",", ":"))
-    with open("payload-update.json", "w", encoding="utf-8") as handle:
+    with open("payload.json", "w", encoding="utf-8") as handle:
         json.dump(content, handle, ensure_ascii=False, separators=(",", ":"))
     with open("payload-target.json", "w") as handle:
-        json.dump({"exists": existing is not None}, handle)
+        json.dump({"exists": existing is not None, "published_revision_id": existing["published_revision_id"] if existing else None}, handle)
     print(f"Built payloads for {ext_id} {version} ({size} bytes)")
 
 

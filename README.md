@@ -37,14 +37,13 @@ The publisher polls `GET /packaging-jobs/{jobId}` until it has an immutable arti
 download URL. A failed or timed-out job stops publication; a retry reuses queued
 or completed work. The submitted
 release references those values, preserving earlier managed artifacts and
-external release history. The workflow then approves the revision using its
-existing `extensions:publish` permission.
+external release history. New extensions wait for moderator approval. Updates to accepted extensions publish immediately when the client has both `extensions:publish` and local `can_publish`; otherwise they remain pending. The workflow makes no approval call.
 
-Deploy the package-enabled Extensions v2 API before using this publisher in
+Deploy the matching Extensions v2 API, including migration `0038`, before using this publisher in
 production. Its queue, private storage and package mode must be configured
 and smoke-tested first. The machine client must have
 `extensions:push`, an active developer mapping and permission to publish for the
-same developer. Package ZIPs remain private until the revision is approved.
+same developer. Package ZIPs remain private until the revision is published.
 
 Stable releases become the selected latest release. Prereleases retain the
 previous managed selection when one exists; the listing's manifest metadata
@@ -58,10 +57,7 @@ module constraints remain unchanged. Existing release history may omit PHP;
 new module manifests must still declare it. The readme, source and changelog links
 are managed independently in the directory.
 
-Publishing reads existing public release history before submitting. A public
-404 may mean a delisted or unpublished extension: a subsequent create conflict
-stops publishing rather than switching to an update without that history.
-Resolve the pending or hidden listing before retrying.
+Publishing reads the mapped developer's owned detail, including delisted history, before constructing one `payload.json` and `payload-target.json`. The latter captures the publication revision from the same read. Updates send it as a strong `If-Match`; `412` stops the run so it can reload and rebuild the release history. A create conflict never falls back to an update without history. Pending proposals stop payload construction until their owner replaces them or a moderator reviews them. Updating a delisted extension keeps it hidden.
 
 ## Secrets
 

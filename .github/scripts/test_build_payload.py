@@ -42,7 +42,7 @@ class PublisherTests(unittest.TestCase):
     def build(self, history=None, *, description=None, archive_manifest=None):
         (self.package / "manifest.json").write_text(json.dumps(self.meta))
         version = self.meta["version"]
-        existing = {"releases": history, "description": description} if history is not None else None
+        existing = {"releases": history, "description": description, "published_revision_id": "12345678-1234-4234-8234-123456789abc"} if history is not None else None
         artifact = {
             "id": "134cf413-b5ab-4f57-b2ad-520020af880d",
             "sha256": "a" * 64,
@@ -57,26 +57,25 @@ class PublisherTests(unittest.TestCase):
             patch.object(publisher, "validate_package", return_value=artifact),
         ):
             publisher.main()
-        return json.loads(Path("payload-create.json").read_text()), json.loads(Path("payload-update.json").read_text())
+        return json.loads(Path("payload.json").read_text())
 
     def test_preserves_manifest_metadata_and_compound_requirements(self):
-        create, update = self.build()
+        create = self.build()
         self.assertEqual(create["identifier"], self.meta["id"])
         self.assertNotIn("id", create)
-        self.assertNotIn("identifier", update)
         for field in self.meta:
             if field != "id":
                 self.assertEqual(create[field], self.meta[field])
         self.assertNotIn("website", create)
         self.assertNotIn("homepage_url", create)
-        self.assertNotIn("id", update)
         self.assertEqual(create["releases"][0]["requires"], self.meta["requires"])
         self.assertNotIn("min_fossbilling_version", create["releases"][0])
         self.assertEqual(create["readme"], "# Example\n")
-        self.assertEqual(create, {**update, "identifier": "example_module"})
+        self.assertFalse(Path("payload-create.json").exists())
+        self.assertFalse(Path("payload-update.json").exists())
 
     def test_release_references_the_validated_upload(self):
-        create, _ = self.build([{ "tag": "1.0.0", "is_latest": True, "artifact_id": "old", "sha256": "b" * 64, "requires": self.meta["requires"] }])
+        create = self.build([{ "tag": "1.0.0", "is_latest": True, "artifact_id": "old", "sha256": "b" * 64, "requires": self.meta["requires"] }])
         release = create["releases"][0]
         self.assertEqual(release["artifact_id"], "134cf413-b5ab-4f57-b2ad-520020af880d")
         self.assertEqual(release["sha256"], "a" * 64)
@@ -89,7 +88,7 @@ class PublisherTests(unittest.TestCase):
     def test_uses_zip_metadata_and_preserves_an_existing_listing_description(self):
         archive_manifest = {**self.meta, "name": "From the ZIP", "requires": {"fossbilling": "^1.0", "php": "^8.4"}}
         (self.package / "README.md").unlink()
-        create, _ = self.build(
+        create = self.build(
             [{"tag": "1.0.0", "download_url": "https://example.test/old.zip", "requires": self.meta["requires"]}],
             description="Directory description",
             archive_manifest=archive_manifest,
@@ -105,7 +104,7 @@ class PublisherTests(unittest.TestCase):
         self.meta["version"] = "1.3.0-beta.1"
         history = [{"tag": "1.0.0", "date": "2026-01-01", "download_url": "https://api.example.test/stable.zip", "artifact_id": "old-artifact", "sha256": "b" * 64, "requires": old["requires"], "is_latest": True}]
         with patch.object(publisher, "api_json", return_value={"manifest": old}):
-            create, _ = self.build(history)
+            create = self.build(history)
         self.assertEqual(create["version"], "1.0.0")
         self.assertEqual(create["description"], "Stable listing")
         self.assertEqual(create["download_url"], history[0]["download_url"])
@@ -118,7 +117,7 @@ class PublisherTests(unittest.TestCase):
             {"tag": "1.3.0-beta.1", "artifact_id": "current", "is_latest": True},
             {"tag": "1.0.0", "artifact_id": "stable", "download_url": "https://example.test/stable.zip", "requires": self.meta["requires"]},
         ]
-        create, _ = self.build(history)
+        create = self.build(history)
         self.assertEqual(create["version"], "1.3.0-beta.1")
         self.assertTrue(create["releases"][0]["is_latest"])
         self.assertNotIn("is_latest", create["releases"][1])
@@ -141,16 +140,37 @@ class PublisherTests(unittest.TestCase):
             "requires": self.meta["requires"],
             "is_latest": True,
         }
-        create, _ = self.build([external])
+        create = self.build([external])
         self.assertEqual(create["version"], self.meta["version"])
         self.assertTrue(create["releases"][0]["is_latest"])
         self.assertEqual(create["releases"][1], {k: v for k, v in external.items() if k != "is_latest"})
 
     def test_reruns_replace_the_same_version_and_preserve_other_requirements(self):
         old = {"tag": "1.0.0", "date": "2026-01-01", "download_url": "https://example.com/old.zip", "requires": {"fossbilling": "~0.7", "php": "^8.2", "modules": {"old": "^1"}}}
-        create, _ = self.build([{"tag": "1.2.3"}, old])
+        create = self.build([{"tag": "1.2.3"}, old])
         self.assertEqual([entry["tag"] for entry in create["releases"]], ["1.2.3", "1.0.0"])
         self.assertEqual(create["releases"][1], old)
+
+    def test_republishing_replaces_a_v_prefixed_version_and_keeps_its_selection(self):
+        for version in ["1.2.3", "1.3.0-beta.1+build.4"]:
+            with self.subTest(version=version):
+                self.meta["version"] = version
+                current = {
+                    "tag": f"v{version}", "artifact_id": "current", "is_latest": True,
+                    "download_url": "https://example.test/current.zip", "requires": self.meta["requires"],
+                }
+                other = {
+                    "tag": "v1.0.0", "artifact_id": "stable", "date": "2026-01-01",
+                    "download_url": "https://example.test/stable.zip", "requires": self.meta["requires"],
+                }
+                stable_manifest = {**self.meta, "version": "1.0.0"}
+                with patch.object(publisher, "api_json", return_value={"manifest": stable_manifest}):
+                    payload = self.build([current, other])
+                self.assertEqual([release["tag"] for release in payload["releases"]], [version, "v1.0.0"])
+                self.assertEqual(payload["version"], version)
+                self.assertTrue(payload["releases"][0]["is_latest"])
+                self.assertEqual(payload["releases"][1], other)
+                self.assertNotIn("is_latest", payload["releases"][1])
 
     def test_requires_a_distributable(self):
         self.release["assets"] = []
@@ -169,9 +189,9 @@ class PublisherTests(unittest.TestCase):
 
     def test_target_comes_from_the_history_read(self):
         self.build()
-        self.assertEqual(json.loads(Path("payload-target.json").read_text()), {"exists": False})
+        self.assertEqual(json.loads(Path("payload-target.json").read_text()), {"exists": False, "published_revision_id": None})
         self.build([{"tag": "1.0.0", "requires": self.meta["requires"]}])
-        self.assertEqual(json.loads(Path("payload-target.json").read_text()), {"exists": True})
+        self.assertEqual(json.loads(Path("payload-target.json").read_text()), {"exists": True, "published_revision_id": "12345678-1234-4234-8234-123456789abc"})
 
     def test_requires_php_in_the_zip_manifest(self):
         archive_manifest = {**self.meta, "requires": {"fossbilling": "^1.0"}}
@@ -180,7 +200,7 @@ class PublisherTests(unittest.TestCase):
 
     def test_release_cap_is_preserved(self):
         history = [{"tag": f"0.0.{index}"} for index in range(101)]
-        self.assertEqual(len(self.build(history)[0]["releases"]), 100)
+        self.assertEqual(len(self.build(history)["releases"]), 100)
 
     def test_fetch_only_treats_404_as_a_new_extension(self):
         for code in [404, 401, 429, 500]:
@@ -195,8 +215,18 @@ class PublisherTests(unittest.TestCase):
 
     def test_fetch_returns_current_release_fields_unchanged(self):
         entry = {"tag": "1.0.0", "requires": {"fossbilling": "^0.8", "php": "^8"}, "artifact_id": "package", "sha256": "a" * 64}
-        with patch.dict(os.environ, {"API_TOKEN": "test", "API_BASE_URL": "https://api.example.test"}), patch.object(publisher.urllib.request, "urlopen", return_value=io.StringIO(json.dumps({"result": {"releases": [entry]}}))):
-            self.assertEqual(publisher.fetch_existing_extension("example"), {"releases": [entry]})
+        with patch.dict(os.environ, {"API_TOKEN": "test", "API_BASE_URL": "https://api.example.test"}), patch.object(publisher.urllib.request, "urlopen", return_value=io.StringIO(json.dumps({"result": {"published": {"releases": [entry]}, "pending_revision": None, "published_revision_id": "12345678-1234-4234-8234-123456789abc"}}))):
+            self.assertEqual(publisher.fetch_existing_extension("example"), {"releases": [entry], "published_revision_id": "12345678-1234-4234-8234-123456789abc"})
+
+    def test_owned_history_is_required_and_pending_proposals_stop_publication(self):
+        for record in [{"releases": []}, {"published": {"releases": []}, "pending_revision": {"id": "proposal"}, "published_revision_id": None}]:
+            with patch.dict(os.environ, {"API_TOKEN": "test", "API_BASE_URL": "https://api.example.test"}), patch.object(publisher.urllib.request, "urlopen", return_value=io.StringIO(json.dumps({"result": record}))), self.assertRaises(SystemExit):
+                publisher.fetch_existing_extension("example")
+
+    def test_existing_payload_omits_the_identifier_and_captures_its_revision(self):
+        payload = self.build([])
+        self.assertNotIn("identifier", payload)
+        self.assertEqual(json.loads(Path("payload-target.json").read_text())["published_revision_id"], "12345678-1234-4234-8234-123456789abc")
 
     def test_missing_credentials_stop_history_reads(self):
         with patch.dict(os.environ, {"API_TOKEN": "", "API_BASE_URL": ""}), self.assertRaises(SystemExit):
