@@ -79,37 +79,33 @@ jobs:
           API_TOKEN: ${{ steps.token.outputs.access_token }}
           EXT_ID: ${{ steps.target.outputs.extension_id }}
         run: |
-          api() { # method path [body-file] -> sets HTTP_CODE/HTTP_BODY
-            local method="$1" path="$2" body="${3:-}"
-            if [ -n "$body" ]; then
-              HTTP_BODY=$(curl -sS -D headers.txt -o body.txt -w '%{http_code}' -X "$method" \
-                -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
-                -d @"$body" "$API_BASE_URL$path")
-            else
-              HTTP_BODY=$(curl -sS -D headers.txt -o body.txt -w '%{http_code}' -X "$method" \
-                -H "Authorization: Bearer $API_TOKEN" "$API_BASE_URL$path")
+          api() { # method path body-file -> sets HTTP_CODE/HTTP_BODY
+            local method="$1" path="$2" body="$3"
+            local headers=(-H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json")
+            if [ "$method" = "PUT" ]; then
+              headers+=(-H "If-Match: $MATCH")
             fi
-            HTTP_CODE="$HTTP_BODY"
+            HTTP_CODE=$(curl -sS -D headers.txt -o body.txt -w '%{http_code}' -X "$method" \
+              "${headers[@]}" --data-binary @"$body" "$API_BASE_URL$path")
             HTTP_BODY=$(cat body.txt)
           }
           retry_after() { # seconds from the Retry-After response header, default 60
-            grep -i '^retry-after:' headers.txt | tail -1 | tr -d '\r' | awk '{print $2}' | grep -Eq '^[0-9]+$' \
-              && grep -i '^retry-after:' headers.txt | tail -1 | tr -d '\r' | awk '{print $2}' || echo 60
+            awk 'tolower($1)=="retry-after:" {gsub("\r","",$2); if ($2 ~ /^[0-9]+$/) seconds=$2} END {print (seconds == "" ? 60 : seconds)}' headers.txt
           }
 
-          # Isolate Python imports: tagged files are data, never parser code.
-          # Use the same read that supplied the payload's history. A second
-          # existence probe could switch an empty-history create into an update.
+          # Use the same read for request selection, history and concurrency.
+          # Tagged files are data; JSON parsing never imports from the tag.
           EXISTS=$(python3 -I -c "import json; print(int(json.load(open('payload-target.json'))['exists']))")
+          MATCH=$(python3 -I -c "import json; print(json.dumps(json.load(open('payload-target.json'))['published_revision_id'] or 'none'))")
 
           attempt=0
           while :; do
             if [ "$EXISTS" = "1" ]; then
-              api PUT "/extensions/$EXT_ID" payload-update.json
-              ok=202
+              api PUT "/extensions/$EXT_ID" payload.json
+              ok="200 202"
             else
-              api POST "/extensions" payload-create.json
-              ok=201
+              api POST "/extensions" payload.json
+              ok="201"
             fi
             if [ "$HTTP_CODE" = "429" ] && [ "$attempt" -lt 3 ]; then
               WAIT=$(retry_after)
@@ -119,19 +115,23 @@ jobs:
               continue
             fi
             if [ "$HTTP_CODE" = "409" ] && [ "$EXISTS" = "0" ]; then
-              echo "::error::Create conflicted after a public 404: $HTTP_BODY"
+              echo "::error::Create conflicted after a missing listing: $HTTP_BODY"
               echo "::error::History was unavailable. Resolve the hidden/reserved extension or retry after it becomes public; refusing to overwrite releases."
               exit 1
             fi
             break
           done
 
-          if [ "$HTTP_CODE" = "409" ]; then
-            echo "::error::API refused with 409: $HTTP_BODY"
-            echo "::error::A revision is likely already pending review — a moderator must approve or reject it before this release can publish."
+          if [ "$HTTP_CODE" = "412" ]; then
+            echo "::error::Published content changed. Rerun to rebuild the payload with current release history."
             exit 1
           fi
-          if [ "$HTTP_CODE" != "$ok" ]; then
+          if [ "$HTTP_CODE" = "409" ]; then
+            echo "::error::API refused with 409: $HTTP_BODY"
+            echo "::error::Resolve any pending proposal before retrying. Its owner can replace it, or a moderator can review it."
+            exit 1
+          fi
+          if [[ " $ok " != *" $HTTP_CODE "* ]]; then
             echo "::error::Submit failed ($HTTP_CODE): $HTTP_BODY"
             exit 1
           fi
@@ -139,24 +139,12 @@ jobs:
           echo "revision_id=$REVISION_ID" >> "$GITHUB_OUTPUT"
           echo "Submitted revision $REVISION_ID (HTTP $HTTP_CODE)"
 
-      - name: Approve revision
-        env:
-          API_TOKEN: ${{ steps.token.outputs.access_token }}
-          EXT_ID: ${{ steps.target.outputs.extension_id }}
-          REVISION_ID: ${{ steps.submit.outputs.revision_id }}
-        run: |
-          RESP=$(curl -sS -w '\n%{http_code}' -X POST \
-            -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
-            -d '{}' "$API_BASE_URL/extensions/$EXT_ID/revisions/$REVISION_ID/approve?notify=false")
-          CODE=$(echo "$RESP" | tail -1)
-          BODY=$(echo "$RESP" | sed '$d')
-          if [ "$CODE" = "409" ]; then
-            echo "::error::Approve refused with 409: $BODY"
-            echo "::error::Ownership changed since the revision was proposed, or it is no longer pending."
+          STATUS=$(echo "$HTTP_BODY" | python3 -I -c "import json,sys; print(json.load(sys.stdin)['result']['status'])")
+          if [ "$STATUS" = "published" ]; then
+            echo "Published $EXT_ID (revision $REVISION_ID)"
+          elif [ "$STATUS" = "pending" ]; then
+            echo "::notice::Revision $REVISION_ID awaits review. Initial publication requires a moderator; later machine publication requires extensions:publish and can_publish."
+          else
+            echo "::error::Unexpected revision status: $STATUS"
             exit 1
           fi
-          if [ "$CODE" != "200" ]; then
-            echo "::error::Approve failed ($CODE): $BODY"
-            exit 1
-          fi
-          echo "Published $EXT_ID (revision $REVISION_ID)"

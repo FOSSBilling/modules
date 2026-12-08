@@ -36,10 +36,9 @@ class PublishWorkflowTests(unittest.TestCase):
     def run_submit(self, exists, replies, step="Submit revision (create or update)", hostile_module=None, after_api=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "payload-target.json").write_text(json.dumps({"exists": exists}))
+            (root / "payload-target.json").write_text(json.dumps({"exists": exists, "published_revision_id": "12345678-1234-4234-8234-123456789abc" if exists else None}))
             (root / "replies.json").write_text(json.dumps(replies))
-            (root / "payload-create.json").write_text('{}')
-            (root / "payload-update.json").write_text('{}')
+            (root / "payload.json").write_text('{"name":"Update"}')
             hostile_source = "from pathlib import Path\nPath('hostile-imported').write_text('executed')\nraise RuntimeError('tag-controlled import')\n"
             if hostile_module and not after_api:
                 module = root / hostile_module
@@ -57,6 +56,11 @@ method = args[args.index('-X') + 1]
 with open('calls.txt', 'a') as calls:
     calls.write(method + ' ' + args[-1] + '\\n')
 assert method == response['method'], (method, response)
+assert args[args.index('--data-binary') + 1] == '@payload.json', args
+if method == 'PUT':
+    assert 'If-Match: "12345678-1234-4234-8234-123456789abc"' in args, args
+else:
+    assert not any('If-Match' in arg for arg in args), args
 if os.environ.get('HOSTILE_MODULE'):
     module = root / os.environ['HOSTILE_MODULE']
     module.parent.mkdir(parents=True, exist_ok=True)
@@ -74,7 +78,7 @@ else:
                 env.update({"HOSTILE_MODULE": hostile_module, "HOSTILE_SOURCE": hostile_source})
             result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", workflow_run(step)], cwd=root, env=env, capture_output=True, text=True)
             self.assertFalse((root / 'hostile-imported').exists(), 'Tagged content executed during JSON parsing')
-            calls = (root / 'calls.txt').read_text().splitlines()
+            calls = (root / 'calls.txt').read_text().splitlines() if (root / 'calls.txt').exists() else []
             outputs = (root / 'outputs').read_text() if (root / 'outputs').exists() else ''
             return result, calls, outputs
 
@@ -115,9 +119,9 @@ else:
             self.assertFalse((release / 'payload-create.json').exists())
 
     def test_create_and_update_accept_the_merged_api_statuses(self):
-        for exists, method, code in [(False, "POST", 201), (True, "PUT", 202)]:
+        for exists, method, code in [(False, "POST", 201), (True, "PUT", 202), (True, "PUT", 200)]:
             with self.subTest(method=method):
-                result, calls, outputs = self.run_submit(exists, [{"method": method, "code": code, "body": {"result": {"revision_id": "revision", "status": "pending"}}}])
+                result, calls, outputs = self.run_submit(exists, [{"method": method, "code": code, "body": {"result": {"revision_id": "revision", "status": "published" if code == 200 else "pending"}}}])
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(outputs, 'revision_id=revision\n')
@@ -128,11 +132,18 @@ else:
         self.assertEqual(len(calls), 1)
         self.assertIn("refusing to overwrite releases", result.stdout)
 
-    def test_explicit_machine_approval_matches_the_merged_api(self):
-        for code in [200, 403, 409]:
-            result, calls, _ = self.run_submit(True, [{"method": "POST", "code": code, "body": {"result": {"status": "approved"}}}], step="Approve revision")
-            self.assertEqual(result.returncode == 0, code == 200, result.stderr)
-            self.assertEqual(calls, ["POST https://api.example.test/extensions/v2/extensions/example/revisions/revision/approve?notify=false"])
+    def test_machine_publication_has_no_separate_moderation_step(self):
+        result, calls, _ = self.run_submit(True, [{"method": "PUT", "code": 200, "body": {"result": {"revision_id": "revision", "status": "published"}}}])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["PUT https://api.example.test/extensions/v2/extensions/example"])
+        self.assertIn("Published example", result.stdout)
+        self.assertNotIn("Approve revision", (ROOT / ".github/workflows/publish.yml").read_text())
+
+    def test_stale_history_stops_without_retrying_or_overwriting(self):
+        result, calls, _ = self.run_submit(True, [{"method": "PUT", "code": 412, "body": {"error": {"code": "PRECONDITION_FAILED"}}}])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("rebuild", result.stdout)
 
     def test_retries_preserve_update_method_and_payload(self):
         result, calls, _ = self.run_submit(True, [{"method": "PUT", "code": 429, "body": {}}, {"method": "PUT", "code": 202, "body": {"result": {"revision_id": "revision", "status": "pending"}}}])
