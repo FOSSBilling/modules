@@ -314,6 +314,8 @@ def main() -> None:
         new_release["is_latest"] = True
     else:
         selected_manifest = api_json(f"/packages/{previous['artifact_id']}")["manifest"]
+        for entry in history:
+            entry.pop("is_latest", None)
         previous["is_latest"] = True
     content = {key: value for key, value in selected_manifest.items() if key != "id"}
     content.update({

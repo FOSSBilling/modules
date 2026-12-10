@@ -100,17 +100,37 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(create["description"], "Directory description")
         self.assertEqual(create["readme"], archive_manifest["description"])
 
-    def test_prerelease_preserves_the_selected_managed_manifest_and_download(self):
-        old = {**self.meta, "version": "1.0.0", "description": "Stable listing"}
+    def test_prerelease_selects_managed_release_over_the_selected_external_release(self):
+        old = {
+            **self.meta,
+            "version": "1.0.0",
+            "description": "Stable listing",
+            "requires": {"fossbilling": "^0.8", "php": "^8.2"},
+        }
         self.meta["version"] = "1.3.0-beta.1"
-        history = [{"tag": "1.0.0", "date": "2026-01-01", "download_url": "https://api.example.test/stable.zip", "artifact_id": "old-artifact", "sha256": "b" * 64, "requires": old["requires"], "is_latest": True}]
+        external = {
+            "tag": "1.1.0",
+            "date": "2026-02-01",
+            "download_url": "https://example.test/external.zip",
+            "requires": self.meta["requires"],
+            "is_latest": True,
+        }
+        managed = {
+            "tag": "1.0.0",
+            "date": "2026-01-01",
+            "download_url": "https://api.example.test/stable.zip",
+            "artifact_id": "old-artifact",
+            "sha256": "b" * 64,
+            "requires": old["requires"],
+        }
         with patch.object(publisher, "api_json", return_value={"manifest": old}):
-            create, _ = self.build(history)
+            create, _ = self.build([external, managed])
         self.assertEqual(create["version"], "1.0.0")
         self.assertEqual(create["description"], "Stable listing")
-        self.assertEqual(create["download_url"], history[0]["download_url"])
-        self.assertNotIn("is_latest", create["releases"][0])
-        self.assertTrue(create["releases"][1]["is_latest"])
+        self.assertEqual(create["requires"], old["requires"])
+        self.assertEqual(create["download_url"], managed["download_url"])
+        selected = [entry["tag"] for entry in create["releases"] if entry.get("is_latest")]
+        self.assertEqual(selected, ["1.0.0"])
 
     def test_retry_keeps_a_selected_prerelease_selected(self):
         self.meta["version"] = "1.3.0-beta.1"
